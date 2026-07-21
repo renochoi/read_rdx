@@ -1,239 +1,107 @@
-'''
-Created on Jul 24, 2018
+"""Readers for Radiometrics MP-3000A RDX CSV exports."""
 
-@author: reno
-'''
-import os, re, sys, glob
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
 import pandas as pd
-import numpy as np
+
+
+_UNSAFE_HEADER_CHARACTERS = re.compile(r"[+\-%/|: ()]")
+
 
 class RDXRead:
-    def read_lv0(self,f, *args):
+    """Split and load MP-3000A level 0, 1, and 2 CSV records."""
 
-        if not f:
-            print("Missing argument FN, Please provide input filename.")
-        if len(args) == 0:
-            tmp_dir = os.path.dirname(f)
-            dat_idx = '400'
-        else:
-            if len(args) == 1:
-                dat_idx = args[0]
-                tmp_dir = os.path.dirname(f)
-            else:
-                dat_idx = args[0]
-                tmp_dir = args[1]
+    _DEFAULT_RECORDS = {"lv0": "15", "lv1": "50", "lv2": "400"}
 
-        dain = os.path.dirname(f)
-        fn = os.path.basename(f)
+    def read_lv0(self, filename, record_type=None, output_dir=None):
+        return self._read_level(filename, "lv0", record_type, output_dir)
 
-        fn_sep = re.split('[. _]', fn)
-        if fn_sep[2] != 'lv0':
-            print("=============================================================================")
-            print(" Given file is not Level2 data. Please try again with lv0 file. Returning...")
-            print("=============================================================================")
-            return -1
+    def read_lv1(self, filename, record_type=None, output_dir=None):
+        return self._read_level(filename, "lv1", record_type, output_dir)
 
-        f1 = "_".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( dat_idx ) + ".csv"
-        file_exists = os.path.isfile( os.path.join(dain, f1) )
-        print(file_exists) 
-        if not file_exists:
-            bsmwr = radiometrics()
-            bsmwr.prepare_original(f)
+    def read_lv2(self, filename, record_type=None, output_dir=None):
+        return self._read_level(filename, "lv2", record_type, output_dir)
 
-        fin = os.path.join(dain, f1)
+    # Compatibility with the names used by the original example scripts.
+    read_lv0_data = read_lv0
+    read_lv1_data = read_lv1
+    read_lv2_data = read_lv2
 
-        delimiters = ("+", "-", "%", "/", '|', ":", " ", "(", ")")
-        # Get headers (column titles)
-        regexPattern = '|'.join(map(re.escape, delimiters))
-        with open( fin, 'r' ) as d:
-                line = d.readline()     # Read the first line in file
-                h0 = re.split(',|\n', line)
-        d.close()
-        # Read data
-        df = pd.read_csv(fin, skiprows=1,names=h0)
+    def _read_level(self, filename, level, record_type=None, output_dir=None):
+        source = Path(filename)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        if level not in source.stem.split("_"):
+            raise ValueError(f"Expected a {level} file, got: {source.name}")
 
-        # Make time understood in Pandas
-        df["DateTime"] = pd.to_datetime(df["DateTime"], format='%m/%d/%Y %H:%M:%S', utc=True)
+        record_type = str(record_type or self._DEFAULT_RECORDS[level])
+        destination = Path(output_dir) if output_dir else source.parent
+        split_file = destination / f"{source.stem}_{record_type}.csv"
+        if not split_file.exists():
+            self.prepare_original(source, destination)
+        if not split_file.exists():
+            raise ValueError(
+                f"Record type {record_type} was not found in {source.name}"
+            )
 
-        self.df = df
-        return df
+        frame = pd.read_csv(split_file)
+        if "DateTime" not in frame.columns:
+            raise ValueError(f"DateTime column is missing from {split_file.name}")
+        frame["DateTime"] = pd.to_datetime(
+            frame["DateTime"].astype(str).str.strip(), format="mixed", utc=True
+        )
+        self.df = frame
+        return frame
 
-    def read_lv1(self,f, *args):
+    def prepare_original(self, filename, output_dir=None):
+        """Split a mixed RDX CSV into one CSV per header record type.
 
-        if not f:
-            print("Missing argument FN, Please provide input filename.")
-        if len(args) == 0:
-            tmp_dir = os.path.dirname(f)
-            dat_idx = '50'
-        else:
-            if len(args) == 1:
-                dat_idx = args[0]
-                tmp_dir = os.path.dirname(f)
-            else:
-                dat_idx = args[0]
-                tmp_dir = args[1]
+        MP-3000A headers use a base record number (for example, 50), while
+        matching data rows use one of the next five numbers (51 through 55).
+        The returned list contains the base record numbers found in the file.
+        """
 
-        dain = os.path.dirname(f)
-        fn = os.path.basename(f)
+        source = Path(filename)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        destination = Path(output_dir) if output_dir else source.parent
+        destination.mkdir(parents=True, exist_ok=True)
 
-        fn_sep = re.split('[. _]', fn)
-        if fn_sep[2] != 'lv1':
-            print("=============================================================================")
-            print(" Given file is not Level2 data. Please try again with lv1 file. Returning...")
-            print("=============================================================================")
-            return -1
+        record_types = []
+        output_paths = {}
+        with source.open("r", encoding="utf-8-sig", newline="") as stream:
+            for raw_line in stream:
+                fields = raw_line.rstrip("\r\n").split(",")
+                if len(fields) < 3:
+                    continue
 
-        f1 = "_".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( dat_idx ) + ".csv"
-        file_exists = os.path.isfile( os.path.join(dain, f1) )
-        if not file_exists:
-            bsmwr = radiometrics()
-            bsmwr.prepare_original(f)
+                cleaned = [_UNSAFE_HEADER_CHARACTERS.sub("", value) for value in fields]
+                if cleaned[0] == "Record":
+                    record_type = cleaned[2]
+                    record_types.append(record_type)
+                    output_path = destination / f"{source.stem}_{record_type}.csv"
+                    output_paths[record_type] = output_path
+                    output_path.write_text(",".join(cleaned) + "\n", encoding="utf-8")
+                    continue
 
-        fin = os.path.join(dain, f1)
+                try:
+                    row_type = int(cleaned[2])
+                except ValueError:
+                    continue
 
-        delimiters = ("+", "-", "%", "/", '|', ":", " ", "(", ")")
-        # Get headers (column titles)
-        regexPattern = '|'.join(map(re.escape, delimiters))
-        with open( fin, 'r' ) as d:
-                line = d.readline()     # Read the first line in file
-                h0 = re.split(',|\n', line)
-        d.close()
-        # Read data
-        df = pd.read_csv(fin, skiprows=1, names=h0)
+                for record_type in record_types:
+                    base_type = int(record_type)
+                    if base_type < row_type <= base_type + 5:
+                        with output_paths[record_type].open("a", encoding="utf-8") as output:
+                            output.write(raw_line.rstrip("\r\n") + "\n")
+                        break
 
-        # Make time understood in Pandas
-        df["DateTime"] = pd.to_datetime(df["DateTime"], format='%m/%d/%y %H:%M:%S', utc=True)
+        self.dataidx = record_types
+        return record_types
 
-        self.df = df
-        return df
 
-    def read_lv2(self,f,*args):
-
-        if not f:
-            print("Missing argument FN, Please provide input filename.")
-        if len(args) == 0:
-            tmp_dir = os.path.dirname(f)
-            dat_idx = '400'
-        else:
-            if len(args) == 1:
-                dat_idx = args[0]
-                tmp_dir = os.path.dirname(f)
-            else:
-                dat_idx = args[0]
-                tmp_dir = args[1]
-
-        dain = os.path.dirname(f)
-        fn = os.path.basename(f)
-
-        fn_sep = re.split('[. _]', fn)
-        if fn_sep[2] != 'lv2':
-            print("=============================================================================")
-            print(" Given file is not Level2 data. Please try again with lv2 file. Returning...")
-            print("=============================================================================")
-            return -1
-
-        f1 = "_".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( dat_idx ) + ".csv"
-        file_exists = os.path.isfile( os.path.join(dain, f1) )
-        print(file_exists) 
-        if not file_exists:
-            bsmwr = radiometrics()
-            bsmwr.prepare_original(f)
-
-        fin = os.path.join(dain, f1)
-
-        delimiters = ("+", "-", "%", "/", '|', ":", " ", "(", ")")
-        # Get headers (column titles)
-        regexPattern = '|'.join(map(re.escape, delimiters))
-        with open( fin, 'r' ) as d:
-                line = d.readline()     # Read the first line in file
-                h0 = re.split(',|\n', line)
-        d.close()
-        # Read data
-        df = pd.read_csv(fin, skiprows=1,names=h0)
-
-        # Make time understood in Pandas
-        df["DateTime"] = pd.to_datetime(df["DateTime"], format='%m/%d/%y %H:%M:%S', utc=True)
-
-        self.df = df
-        return df
-    
-    def prepare_original(self, fn, *args):
-
-        if not fn:
-            print("Missing argument FN, Please provide input filename.")
-        if len(args) == 0:
-            tmp_dir = os.path.dirname(fn)
-        else:
-            tmp_dir = args[0]
-        fn_sep = fn.split(".")
-
-        dataidx = []
-        datanum = []
-        delimiters = ("+", "-", "%", "/", '|', ":", " ", "(", ")")
-        regexPattern = '|'.join(map(re.escape, delimiters))
-        with open( fn, 'r' ) as d:
-            while True:
-                line = d.readline()     # Read the first line in file
-                if not line: 
-                    self.dataidx = [0]
-                    return dataidx
-                    break
-                h0 = re.split(',|\n', line)
-                nh = len( h0 ) - 1      # Number of headers. Ignore last header since it's '/n'
-                # 
-                # Remove inappropriate letters for BIN filename
-                # 
-                h1 = [ "".join( re.split(regexPattern, h0[i]) ) for i in range(0,nh) ]
-                                        #---------------------------
-                if h1[0] == "Record":   # Header for each data type
-                                        #---------------------------
-                    dataidx.append( h1[2] )
-                    datanum.append(1)
-
-                    foun = ".".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( h1[2] ) + '.csv'
-                    fou = open( os.path.join(tmp_dir, foun), 'w' )                     # Open input file
-                    fou.write( ",".join(h1) + "\n" )                                # Write data (Add \n for new line
-                    fou.close()                                                     # Close input file
-                                        #-------------------------
-                else:                   # Data for each data type
-                                        #-------------------------
-                    if h1[2] == '99':
-                        if dataidx.count('99') == 0:
-                            dataidx.append( h1[2] )
-                            datanum.append(1)
-                            file_op_index = 'w'
-                        else:
-                            datanum[dataidx.index('99')] = datanum[dataidx.index('99')] + 1
-                            file_op_index = 'a'
-
-                            foun = ".".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( "99" ) + '.csv'
-                            fou = open( os.path.join(tmp_dir, foun), file_op_index )   # Open input file
-                            fou.write( line )                                       # Write data
-                            fou.close()                                             # Close input file
-                    else:
-                        for i in range( 0, len(dataidx) ):
-                            line_index = int(h1[2])
-                            data_index = int(dataidx[i])
-                            if (line_index > data_index and line_index <= data_index + 5):
-                                #
-                                # There are types of data line ends with comma(,), which Python code recognise
-                                # as null('') at re.split. In this case, comma separated array shows one more
-                                # elements than it should. If last element of comma separated array contains
-                                # null(''), it should drop as bellow. 
-                                #
-                                h1len = len(h1)
-                                if h1[h1len-1] == '':
-                                    h1 = h1[0:h1len-1]
-                                    nh = nh - 1
-
-                                datanum[dataidx.index(dataidx[i])] = datanum[dataidx.index(dataidx[i])] + 1
-
-                                foun = ".".join(fn_sep[:len(fn_sep)-1]) + "_{0}".format( dataidx[i] ) + '.csv'
-                                fou = open( os.path.join(tmp_dir, foun), 'a' )         # Open input file
-                                fou.write( line )                                   # Write data
-                                fou.close()                                         # Close input file
-
-        d.close()
-        self.dataidx = dataidx
-        return dataidx
-    
+# Backward-compatible class name used by early versions of this repository.
+radiometrics = RDXRead
